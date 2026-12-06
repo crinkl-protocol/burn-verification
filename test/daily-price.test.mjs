@@ -5,7 +5,10 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { test } from "node:test";
-import { parseGmvHistoricalPriceSelectionV1, verifyGmvHistoricalPriceV1, MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS } from "../dist/index.js";
+import { parseGmvHistoricalPriceSelectionV1, verifyGmvHistoricalPriceV1, MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS,
+  isEarlierPriceDayAuthorizedV1, GMV_PRICE_KNOWN_ABSENT_DAYS_V1, GMV_PRICE_ABSENCE_AS_OF_DAY_V1 } from "../dist/index.js";
+import { verifyHistorical } from "../dist/dailyPriceV1.js";
+import * as publicApi from "../dist/index.js";
 import { canonicalize } from "../dist/canonical.js";
 
 // Public signed evidence, frozen from the Sep25 fixing archive. Private keys
@@ -70,21 +73,52 @@ for(const reason of ["NOT_FOUND","TRANSPORT_UNAVAILABLE"]) test(`verified previo
   assert.equal(result.fixingWindowDay,result.priceSelection.gmvWindowDay-1);
   assert.equal(result.priceSelection.primaryLookup.reason,reason);
 });
-for(let lag=1;lag<=MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS;lag++) test(`D#2795 nearest-earlier price ${lag} day(s) before the GMV day verifies`,()=>{
+// The fixture day has real neighbours, so these tests inject the absent set (internal function, not in the package index).
+const absentAfterFixture=lag=>new Set(Array.from({length:lag},(_,i)=>day+1+i));
+test("D#2795 the injected-set test hook is not part of the public package",()=>{
+  assert.equal(publicApi.verifyHistorical,undefined); assert.equal(publicApi.parseSelection,undefined);
+});
+for(let lag=2;lag<=MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS;lag++) test(`D#2795 nearest-earlier price ${lag} days before verifies only when every nearer day is authenticated absent`,()=>{
   const input=historicalInput(); lagged(input,lag);
-  const result=verifyGmvHistoricalPriceV1(input);
+  const result=verifyHistorical(input,absentAfterFixture(lag),day+lag);
   assert.equal(result.fixingWindowDay,day);
   assert.equal(result.priceSelection.gmvWindowDay-result.priceSelection.priceWindowDay,lag);
   assert.equal(result.aggregate.aggregation.priceMicroUsdPerToken,101356);
+  assert.throws(()=>verifyGmvHistoricalPriceV1(input),/HISTORICAL_PRICE_SELECTION_INVALID/); // production table does not list these days
 });
-test("D#2795 the lookback bound is exactly seven days and a canonical selection round-trips",()=>{
+for(const [name,absent,asOf] of [
+  ["a nearer day (D-1) has a fixing",new Set([day+1,day+3]),day+3],
+  ["the GMV day itself has a fixing",new Set([day+1,day+2]),day+3],
+  ["the chosen day is listed absent",new Set([day,day+1,day+2,day+3]),day+3],
+  ["the GMV day is after the table's as-of day",new Set([day+1,day+2,day+3]),day+2]
+]) test(`D#2795 negative: lag 3 rejected when ${name}`,()=>{
+  const input=historicalInput(); lagged(input,3);
+  assert.throws(()=>verifyHistorical(input,absent,asOf),/HISTORICAL_PRICE_SELECTION_INVALID/);
+});
+test("D#2795 lag 1 (legacy D-1) needs no table and a transport reason is still accepted",()=>{
+  const input=historicalInput(); fallback(input,"TRANSPORT_UNAVAILABLE");
+  assert.equal(verifyGmvHistoricalPriceV1(input).fixingWindowDay,day);
+});
+test("D#2795 the shipped table authorizes Nov 21 -> Nov 19 and refuses the real counterexamples",()=>{
   assert.equal(MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS,7);
-  const input=historicalInput(); lagged(input,7);
+  assert.equal(isEarlierPriceDayAuthorizedV1(20778,20776),true);   // 20777 and 20778 absent, 20776 present
+  assert.equal(isEarlierPriceDayAuthorizedV1(20778,20775),false);  // 20776 has a fixing
+  assert.equal(isEarlierPriceDayAuthorizedV1(20778,20771),false);  // 7 days back, nearer days have fixings
+  assert.equal(isEarlierPriceDayAuthorizedV1(20773,20767),false);  // Astra counterexample: 20773 has its own fixing
+  assert.equal(isEarlierPriceDayAuthorizedV1(20778,20778),false);
+  assert.equal(isEarlierPriceDayAuthorizedV1(20778,20779),false);
+  assert.equal(isEarlierPriceDayAuthorizedV1(20783,20781),false);  // beyond the as-of day: not covered
+  assert.equal(isEarlierPriceDayAuthorizedV1(20783,20782),true);   // legacy D-1 everywhere
+  assert.equal(GMV_PRICE_ABSENCE_AS_OF_DAY_V1,20792);
+  assert.deepEqual([...GMV_PRICE_KNOWN_ABSENT_DAYS_V1],[20730,20736,20761,20768,20777,20778,20782,20792]);
+});
+test("D#2795 a canonical selection round-trips",()=>{
+  const input=historicalInput(); fallback(input);
   assert.equal(canonicalize(parseGmvHistoricalPriceSelectionV1(input.priceSelection)),canonicalize(input.priceSelection));
 });
 test("D#2795 a fallback that names a different fixing day than the signed aggregate is still rejected",()=>{
   const input=historicalInput(); lagged(input,3); input.priceSelection.priceWindowDay=day+1;
-  assert.throws(()=>verifyGmvHistoricalPriceV1(input),/HISTORICAL_PRICE_DATE_MISMATCH/);
+  assert.throws(()=>verifyHistorical(input,new Set([day+2,day+3]),day+3),/HISTORICAL_PRICE_DATE_MISMATCH/);
 });
 for(const delta of [-1,1]) test(`historical consumer rejects ${delta} micro-USD price difference`,()=>{
   const input=historicalInput(); input.expected.priceMicroUsdPerToken+=delta;

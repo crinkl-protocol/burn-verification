@@ -308,7 +308,32 @@ export interface VerifiedGmvHistoricalPriceV1 extends VerifiedGmvPriceAggregateV
 }
 /** Furthest back (in whole UTC days) a burn may reach for a committee price when the GMV day has none. */
 export const MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS = 7;
+/**
+ * D#2795 authenticated absence. A fixing can only be published inside its own UTC day (the verifier rejects a
+ * wrong-day publication), so once a day has ended with no fixing, that absence is permanent. These are the ended
+ * days with no stored fixing on solana-devnet as read from the public price-fixing endpoint on 2026-12-06
+ * (HTTP 404 for exactly these days in 20721..20792). They ship in the reviewed, hash-pinned verifier, so every
+ * verifier sees the same set. A fallback further than one day back is accepted only when the GMV day and every day
+ * between it and the chosen fixing are listed here, so a non-nearest choice cannot be accepted. Days after
+ * GMV_PRICE_ABSENCE_AS_OF_DAY_V1 are not covered: only the legacy one-day fallback exists for them.
+ */
+export const GMV_PRICE_ABSENCE_AS_OF_DAY_V1 = 20792;
+export const GMV_PRICE_KNOWN_ABSENT_DAYS_V1: ReadonlySet<number> =
+  new Set([20730, 20736, 20761, 20768, 20777, 20778, 20782, 20792]);
+export function isEarlierPriceDayAuthorizedV1(gmvWindowDay: number, priceWindowDay: number,
+  absent: ReadonlySet<number> = GMV_PRICE_KNOWN_ABSENT_DAYS_V1, asOfDay: number = GMV_PRICE_ABSENCE_AS_OF_DAY_V1): boolean {
+  const lag = gmvWindowDay - priceWindowDay;
+  if (!Number.isInteger(lag) || lag < 1 || lag > MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS) return false;
+  if (lag === 1) return true; // legacy D-1 rule, unchanged
+  if (gmvWindowDay > asOfDay || absent.has(priceWindowDay)) return false;
+  for (let day = priceWindowDay + 1; day <= gmvWindowDay; day++) if (!absent.has(day)) return false;
+  return true;
+}
 export function parseGmvHistoricalPriceSelectionV1(input: unknown): GmvHistoricalPriceSelectionV1 {
+  return parseSelection(input, GMV_PRICE_KNOWN_ABSENT_DAYS_V1, GMV_PRICE_ABSENCE_AS_OF_DAY_V1);
+}
+/** @internal tests only: not re-exported from the package index. */
+export function parseSelection(input: unknown, absent: ReadonlySet<number>, asOfDay: number): GmvHistoricalPriceSelectionV1 {
   try {
     const selection = exact(input, ["rule", "gmvWindowDay", "priceWindowDay", "registryNetworkId",
       "aggregateArtifactContentHash", "aggregateHash", "primaryLookup"]);
@@ -321,7 +346,8 @@ export function parseGmvHistoricalPriceSelectionV1(input: unknown): GmvHistorica
     // keeper's pinned choice (as before, a verifier cannot see what the keeper did not find); the bound is enforced here.
     const lag = gmvWindowDay - priceWindowDay;
     const fallback = lag >= 1 && lag <= MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS && lookup.status === "UNAVAILABLE" &&
-      (lookup.reason === "NOT_FOUND" || lookup.reason === "TRANSPORT_UNAVAILABLE");
+      (lookup.reason === "NOT_FOUND" || lookup.reason === "TRANSPORT_UNAVAILABLE") &&
+      isEarlierPriceDayAuthorizedV1(gmvWindowDay, priceWindowDay, absent, asOfDay);
     if (selection.rule !== "GMV_DAY_OR_PREVIOUS_DAY_V1" || (!direct && !fallback)) reject("HISTORICAL_PRICE_SELECTION_INVALID");
     const registryNetworkId = asString(selection.registryNetworkId, "registryNetworkId");
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u.test(registryNetworkId)) reject("HISTORICAL_PRICE_SELECTION_INVALID");
@@ -344,8 +370,12 @@ export function parseGmvHistoricalPriceSelectionV1(input: unknown): GmvHistorica
  * bin/lib/gmv-price-committee-selection.mjs.
  */
 export function verifyGmvHistoricalPriceV1(input: VerifyGmvHistoricalPriceInputV1): VerifiedGmvHistoricalPriceV1 {
+  return verifyHistorical(input, GMV_PRICE_KNOWN_ABSENT_DAYS_V1, GMV_PRICE_ABSENCE_AS_OF_DAY_V1);
+}
+/** @internal tests only: not re-exported from the package index. */
+export function verifyHistorical(input: VerifyGmvHistoricalPriceInputV1, absent: ReadonlySet<number>, asOfDay: number): VerifiedGmvHistoricalPriceV1 {
   try {
-    const selection = parseGmvHistoricalPriceSelectionV1(input.priceSelection), expected = input.expected;
+    const selection = parseSelection(input.priceSelection, absent, asOfDay), expected = input.expected;
     const registrySnapshot = asRecord(input.authenticatedCommittee.registrySnapshot, "authenticated registry snapshot");
     const expectedDay = asNonNegativeInteger(expected.gmvWindowDay, "expected.gmvWindowDay");
     if (selection.gmvWindowDay !== expectedDay || selection.registryNetworkId !== expected.registryNetworkId ||
