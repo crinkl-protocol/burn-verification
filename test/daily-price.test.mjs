@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { test } from "node:test";
-import { parseGmvHistoricalPriceSelectionV1, verifyGmvHistoricalPriceV1 } from "../dist/index.js";
+import { parseGmvHistoricalPriceSelectionV1, verifyGmvHistoricalPriceV1, MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS } from "../dist/index.js";
 import { canonicalize } from "../dist/canonical.js";
 
 // Public signed evidence, frozen from the Sep25 fixing archive. Private keys
@@ -45,6 +45,10 @@ function fallback(input, reason="NOT_FOUND") {
   input.priceSelection.gmvWindowDay=day+1; input.expected.gmvWindowDay=day+1;
   input.priceSelection.primaryLookup={status:"UNAVAILABLE",observedAt:"2026-10-10T00:00:00.000Z",reason};
 }
+function lagged(input, days, reason="NOT_FOUND") {
+  input.priceSelection.gmvWindowDay=day+days; input.expected.gmvWindowDay=day+days;
+  input.priceSelection.primaryLookup={status:"UNAVAILABLE",observedAt:"2026-10-20T00:00:00.000Z",reason};
+}
 function rebindSelection(input) {
   input.committeeSelectionEvidenceHash=contentHash(input.committeeSelectionEvidence);
   const originalStatement=input.authenticatedCommittee.assignment.assignmentId.split(":")[1];
@@ -66,6 +70,22 @@ for(const reason of ["NOT_FOUND","TRANSPORT_UNAVAILABLE"]) test(`verified previo
   assert.equal(result.fixingWindowDay,result.priceSelection.gmvWindowDay-1);
   assert.equal(result.priceSelection.primaryLookup.reason,reason);
 });
+for(let lag=1;lag<=MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS;lag++) test(`D#2795 nearest-earlier price ${lag} day(s) before the GMV day verifies`,()=>{
+  const input=historicalInput(); lagged(input,lag);
+  const result=verifyGmvHistoricalPriceV1(input);
+  assert.equal(result.fixingWindowDay,day);
+  assert.equal(result.priceSelection.gmvWindowDay-result.priceSelection.priceWindowDay,lag);
+  assert.equal(result.aggregate.aggregation.priceMicroUsdPerToken,101356);
+});
+test("D#2795 the lookback bound is exactly seven days and a canonical selection round-trips",()=>{
+  assert.equal(MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS,7);
+  const input=historicalInput(); lagged(input,7);
+  assert.equal(canonicalize(parseGmvHistoricalPriceSelectionV1(input.priceSelection)),canonicalize(input.priceSelection));
+});
+test("D#2795 a fallback that names a different fixing day than the signed aggregate is still rejected",()=>{
+  const input=historicalInput(); lagged(input,3); input.priceSelection.priceWindowDay=day+1;
+  assert.throws(()=>verifyGmvHistoricalPriceV1(input),/HISTORICAL_PRICE_DATE_MISMATCH/);
+});
 for(const delta of [-1,1]) test(`historical consumer rejects ${delta} micro-USD price difference`,()=>{
   const input=historicalInput(); input.expected.priceMicroUsdPerToken+=delta;
   assert.throws(()=>verifyGmvHistoricalPriceV1(input),/PRICE_VALUE_MISMATCH/);
@@ -73,7 +93,9 @@ for(const delta of [-1,1]) test(`historical consumer rejects ${delta} micro-USD 
 const mutations=[
   ["wrong expected GMV day",i=>{i.expected.gmvWindowDay++;},"HISTORICAL_PRICE_SCOPE_MISMATCH"],
   ["trigger-day price selection",i=>{i.priceSelection.priceWindowDay=Date.parse("2026-10-09T00:00:00.000Z")/86400000;},"HISTORICAL_PRICE_SELECTION_INVALID"],
-  ["more than one previous day",i=>{fallback(i);i.priceSelection.gmvWindowDay++;i.expected.gmvWindowDay++;},"HISTORICAL_PRICE_SELECTION_INVALID"],
+  ["older than the lookback bound",i=>{lagged(i,MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS+1);},"HISTORICAL_PRICE_SELECTION_INVALID"],
+  ["price day after the GMV day",i=>{fallback(i);i.priceSelection.gmvWindowDay-=2;i.expected.gmvWindowDay-=2;},"HISTORICAL_PRICE_SELECTION_INVALID"],
+  ["older fixing with an AVAILABLE primary lookup",i=>{lagged(i,2);i.priceSelection.primaryLookup={status:"AVAILABLE",observedAt:"2026-10-10T00:00:00.000Z",reason:"DIRECT_PRICE"};},"HISTORICAL_PRICE_SELECTION_INVALID"],
   ["fallback without unavailable lookup",i=>{i.priceSelection.gmvWindowDay++;i.expected.gmvWindowDay++;},"HISTORICAL_PRICE_SELECTION_INVALID"],
   ["invalid primary as fallback reason",i=>{fallback(i,"INVALID_SIGNATURE");},"HISTORICAL_PRICE_SELECTION_INVALID"],
   ["wrong chain network",i=>{i.expected.priceNetworkId="another-chain-network";},"HISTORICAL_PRICE_SCOPE_MISMATCH"],
