@@ -1,1 +1,1 @@
-{"version":3,"file":"index.d.ts","sourceRoot":"","sources":["../src/index.ts"],"names":[],"mappings":"AAAA,cAAc,uBAAuB,CAAC;AACtC,cAAc,cAAc,CAAC;AAC7B,cAAc,mBAAmB,CAAC"}
+{"version":3,"file":"index.d.ts","sourceRoot":"","sources":["../src/index.ts"],"names":[],"mappings":"AAAA,cAAc,uBAAuB,CAAC;AACtC,cAAc,cAAc,CAAC;AAC7B,OAAO,EACL,yBAAyB,EAAE,oCAAoC,EAAE,8BAA8B,EAC/F,8BAA8B,EAAE,6BAA6B,EAAE,kCAAkC,EACjG,0BAA0B,EAC3B,MAAM,mBAAmB,CAAC;AAC3B,mBAAmB,mBAAmB,CAAC"}
