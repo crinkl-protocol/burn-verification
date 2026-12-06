@@ -267,6 +267,8 @@ export interface GmvHistoricalPriceSelectionV1 {
     readonly observedAt: string;
     readonly reason: "DIRECT_PRICE" | "NOT_FOUND" | "TRANSPORT_UNAVAILABLE";
   };
+  /** Keeper-attested NOT_FOUND observations of the days strictly between the chosen fixing and D (lag > 2 only). */
+  readonly absentDays?: readonly { readonly day: number; readonly observedAt: string }[];
 }
 export interface VerifyGmvHistoricalPriceInputV1 {
   readonly aggregate: unknown;
@@ -309,33 +311,41 @@ export interface VerifiedGmvHistoricalPriceV1 extends VerifiedGmvPriceAggregateV
 /** Furthest back (in whole UTC days) a burn may reach for a committee price when the GMV day has none. */
 export const MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS = 7;
 /**
- * D#2795 authenticated absence. A fixing can only be published inside its own UTC day (the verifier rejects a
- * wrong-day publication), so once a day has ended with no fixing, that absence is permanent. These are the ended
- * days with no stored fixing on solana-devnet as read from the public price-fixing endpoint on 2026-12-06
- * (HTTP 404 for exactly these days in 20721..20792). They ship in the reviewed, hash-pinned verifier, so every
- * verifier sees the same set. A fallback further than one day back is accepted only when the GMV day and every day
- * between it and the chosen fixing are listed here, so a non-nearest choice cannot be accepted. Days after
- * GMV_PRICE_ABSENCE_AS_OF_DAY_V1 are not covered: only the legacy one-day fallback exists for them.
+ * D#2795 nearest earlier price, general for every day. A fallback of one day (D-1) is the legacy rule. A fallback of
+ * 2..7 days is accepted only when the GMV day D, every day between D and the chosen fixing, and the chosen day's
+ * successors are PROVEN ABSENT, and the chosen day itself is not. A day is proven absent when it is in the reviewed
+ * table below (404 read 2026-12-06; also covered by the archive review for Nov 20/21) or when the keeper's pinned
+ * selection carries a NOT_FOUND observation of it taken at least 24 h after the day ended (the grace for late
+ * ingestion of signed publications). The keeper's observation is attested by the keeper alone: it is not an
+ * independently signed absence record. Every verifier applies the same function, so they accept the same choices.
  */
-export const GMV_PRICE_ABSENCE_AS_OF_DAY_V1 = 20792;
 export const GMV_PRICE_KNOWN_ABSENT_DAYS_V1: ReadonlySet<number> =
   new Set([20730, 20736, 20761, 20768, 20777, 20778, 20782, 20792]);
+export const GMV_PRICE_ABSENCE_GRACE_MS_V1 = 86_400_000;
+const DAY_MS = 86_400_000;
+/** attested: day -> observation time (unix ms) of a NOT_FOUND lookup for that day. */
 export function isEarlierPriceDayAuthorizedV1(gmvWindowDay: number, priceWindowDay: number,
-  absent: ReadonlySet<number> = GMV_PRICE_KNOWN_ABSENT_DAYS_V1, asOfDay: number = GMV_PRICE_ABSENCE_AS_OF_DAY_V1): boolean {
+  attested: ReadonlyMap<number, number> = new Map(), absent: ReadonlySet<number> = GMV_PRICE_KNOWN_ABSENT_DAYS_V1): boolean {
   const lag = gmvWindowDay - priceWindowDay;
   if (!Number.isInteger(lag) || lag < 1 || lag > MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS) return false;
   if (lag === 1) return true; // legacy D-1 rule, unchanged
-  if (gmvWindowDay > asOfDay || absent.has(priceWindowDay)) return false;
-  for (let day = priceWindowDay + 1; day <= gmvWindowDay; day++) if (!absent.has(day)) return false;
+  if (absent.has(priceWindowDay) || attested.has(priceWindowDay)) return false;
+  for (let day = priceWindowDay + 1; day <= gmvWindowDay; day++) {
+    if (absent.has(day)) continue;
+    const seen = attested.get(day);
+    if (seen === undefined || seen < (day + 1) * DAY_MS + GMV_PRICE_ABSENCE_GRACE_MS_V1) return false;
+  }
   return true;
 }
 export function parseGmvHistoricalPriceSelectionV1(input: unknown): GmvHistoricalPriceSelectionV1 {
-  return parseSelection(input, GMV_PRICE_KNOWN_ABSENT_DAYS_V1, GMV_PRICE_ABSENCE_AS_OF_DAY_V1);
+  return parseSelection(input, GMV_PRICE_KNOWN_ABSENT_DAYS_V1);
 }
 /** @internal tests only: not re-exported from the package index. */
-export function parseSelection(input: unknown, absent: ReadonlySet<number>, asOfDay: number): GmvHistoricalPriceSelectionV1 {
+export function parseSelection(input: unknown, absent: ReadonlySet<number>): GmvHistoricalPriceSelectionV1 {
   try {
-    const selection = exact(input, ["rule", "gmvWindowDay", "priceWindowDay", "registryNetworkId",
+    const raw = asRecord(input, "historical price evidence");
+    const { absentDays: absentRaw, ...base } = raw;      // optional key: absent for direct and D-1 pins (byte-identical to before)
+    const selection = exact(base, ["rule", "gmvWindowDay", "priceWindowDay", "registryNetworkId",
       "aggregateArtifactContentHash", "aggregateHash", "primaryLookup"]);
     const lookup = exact(selection.primaryLookup, ["status", "observedAt", "reason"]);
     const gmvWindowDay = asNonNegativeInteger(selection.gmvWindowDay, "gmvWindowDay");
@@ -345,9 +355,22 @@ export function parseSelection(input: unknown, absent: ReadonlySet<number>, asOf
     // EARLIER verified fixing, at most MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS back. Which day is "nearest" is the
     // keeper's pinned choice (as before, a verifier cannot see what the keeper did not find); the bound is enforced here.
     const lag = gmvWindowDay - priceWindowDay;
+    const attested = new Map<number, number>();
+    let absentDays: { day: number; observedAt: string }[] | undefined;
+    if (absentRaw !== undefined) {
+      if (!Array.isArray(absentRaw) || absentRaw.length < 1 || absentRaw.length > MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS) reject("HISTORICAL_PRICE_SELECTION_INVALID");
+      absentDays = (absentRaw as unknown[]).map((entry) => {
+        const e = exact(entry, ["day", "observedAt"]); const day = asNonNegativeInteger(e.day, "absent day");
+        const observedAt = timestamp(e.observedAt);
+        if (day <= priceWindowDay || day >= gmvWindowDay || attested.has(day)) reject("HISTORICAL_PRICE_SELECTION_INVALID");
+        attested.set(day, Date.parse(observedAt)); return { day, observedAt };
+      });
+    }
+    if (lookup.status === "UNAVAILABLE" && lookup.reason === "NOT_FOUND") attested.set(gmvWindowDay, Date.parse(timestamp(lookup.observedAt)));
+    // a longer fallback needs D itself definitively NOT_FOUND (a transport failure never authorizes D-2..D-7)
     const fallback = lag >= 1 && lag <= MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS && lookup.status === "UNAVAILABLE" &&
-      (lookup.reason === "NOT_FOUND" || lookup.reason === "TRANSPORT_UNAVAILABLE") &&
-      isEarlierPriceDayAuthorizedV1(gmvWindowDay, priceWindowDay, absent, asOfDay);
+      (lookup.reason === "NOT_FOUND" || (lookup.reason === "TRANSPORT_UNAVAILABLE" && lag === 1)) &&
+      isEarlierPriceDayAuthorizedV1(gmvWindowDay, priceWindowDay, attested, absent) && (absentDays === undefined || lag > 1);
     if (selection.rule !== "GMV_DAY_OR_PREVIOUS_DAY_V1" || (!direct && !fallback)) reject("HISTORICAL_PRICE_SELECTION_INVALID");
     const registryNetworkId = asString(selection.registryNetworkId, "registryNetworkId");
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u.test(registryNetworkId)) reject("HISTORICAL_PRICE_SELECTION_INVALID");
@@ -355,7 +378,8 @@ export function parseSelection(input: unknown, absent: ReadonlySet<number>, asOf
       aggregateArtifactContentHash: asSha256Digest(selection.aggregateArtifactContentHash, "aggregateArtifactContentHash"),
       aggregateHash: asSha256Digest(selection.aggregateHash, "aggregateHash"),
       primaryLookup: { status: direct ? "AVAILABLE" : "UNAVAILABLE", observedAt: timestamp(lookup.observedAt),
-        reason: direct ? "DIRECT_PRICE" : lookup.reason as "NOT_FOUND" | "TRANSPORT_UNAVAILABLE" } };
+        reason: direct ? "DIRECT_PRICE" : lookup.reason as "NOT_FOUND" | "TRANSPORT_UNAVAILABLE" },
+      ...(absentDays ? { absentDays } : {}) };
   } catch (error) {
     if (error instanceof GmvHistoricalPriceErrorV1) throw error;
     return reject("HISTORICAL_PRICE_SELECTION_INVALID");
@@ -370,12 +394,12 @@ export function parseSelection(input: unknown, absent: ReadonlySet<number>, asOf
  * bin/lib/gmv-price-committee-selection.mjs.
  */
 export function verifyGmvHistoricalPriceV1(input: VerifyGmvHistoricalPriceInputV1): VerifiedGmvHistoricalPriceV1 {
-  return verifyHistorical(input, GMV_PRICE_KNOWN_ABSENT_DAYS_V1, GMV_PRICE_ABSENCE_AS_OF_DAY_V1);
+  return verifyHistorical(input, GMV_PRICE_KNOWN_ABSENT_DAYS_V1);
 }
 /** @internal tests only: not re-exported from the package index. */
-export function verifyHistorical(input: VerifyGmvHistoricalPriceInputV1, absent: ReadonlySet<number>, asOfDay: number): VerifiedGmvHistoricalPriceV1 {
+export function verifyHistorical(input: VerifyGmvHistoricalPriceInputV1, absent: ReadonlySet<number>): VerifiedGmvHistoricalPriceV1 {
   try {
-    const selection = parseSelection(input.priceSelection, absent, asOfDay), expected = input.expected;
+    const selection = parseSelection(input.priceSelection, absent), expected = input.expected;
     const registrySnapshot = asRecord(input.authenticatedCommittee.registrySnapshot, "authenticated registry snapshot");
     const expectedDay = asNonNegativeInteger(expected.gmvWindowDay, "expected.gmvWindowDay");
     if (selection.gmvWindowDay !== expectedDay || selection.registryNetworkId !== expected.registryNetworkId ||

@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { test } from "node:test";
 import { parseGmvHistoricalPriceSelectionV1, verifyGmvHistoricalPriceV1, MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS,
-  isEarlierPriceDayAuthorizedV1, GMV_PRICE_KNOWN_ABSENT_DAYS_V1, GMV_PRICE_ABSENCE_AS_OF_DAY_V1 } from "../dist/index.js";
+  isEarlierPriceDayAuthorizedV1, GMV_PRICE_KNOWN_ABSENT_DAYS_V1, GMV_PRICE_ABSENCE_GRACE_MS_V1 } from "../dist/index.js";
 import { verifyHistorical } from "../dist/dailyPriceV1.js";
 import * as publicApi from "../dist/index.js";
 import { canonicalize } from "../dist/canonical.js";
@@ -73,43 +73,62 @@ for(const reason of ["NOT_FOUND","TRANSPORT_UNAVAILABLE"]) test(`verified previo
   assert.equal(result.fixingWindowDay,result.priceSelection.gmvWindowDay-1);
   assert.equal(result.priceSelection.primaryLookup.reason,reason);
 });
-// The fixture day has real neighbours, so these tests inject the absent set (internal function, not in the package index).
-const absentAfterFixture=lag=>new Set(Array.from({length:lag},(_,i)=>day+1+i));
+// Synthetic gap after the fixture price day, for ANY day (no table cutoff): the keeper attests NOT_FOUND for each skipped day.
+const T="2026-10-20T00:00:00.000Z";
+const attest=(input,lag,at=T,skip=[])=>{ input.priceSelection.absentDays=Array.from({length:lag-1},(_,i)=>({day:day+1+i,observedAt:at})).filter(e=>!skip.includes(e.day)); if(!input.priceSelection.absentDays.length) delete input.priceSelection.absentDays; };
+const NONE=new Set();
 test("D#2795 the injected-set test hook is not part of the public package",()=>{
   assert.equal(publicApi.verifyHistorical,undefined); assert.equal(publicApi.parseSelection,undefined);
 });
-for(let lag=2;lag<=MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS;lag++) test(`D#2795 nearest-earlier price ${lag} days before verifies only when every nearer day is authenticated absent`,()=>{
-  const input=historicalInput(); lagged(input,lag);
-  const result=verifyHistorical(input,absentAfterFixture(lag),day+lag);
+for(let lag=2;lag<=MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS;lag++) test(`D#2795 nearest-earlier price ${lag} days before verifies when D and every nearer day carry a NOT_FOUND observation`,()=>{
+  const input=historicalInput(); lagged(input,lag); attest(input,lag);
+  const result=verifyHistorical(input,NONE);
   assert.equal(result.fixingWindowDay,day);
   assert.equal(result.priceSelection.gmvWindowDay-result.priceSelection.priceWindowDay,lag);
   assert.equal(result.aggregate.aggregation.priceMicroUsdPerToken,101356);
-  assert.throws(()=>verifyGmvHistoricalPriceV1(input),/HISTORICAL_PRICE_SELECTION_INVALID/); // production table does not list these days
+  assert.equal(verifyGmvHistoricalPriceV1(input).fixingWindowDay,day);          // production table does not interfere
+  assert.equal(canonicalize(parseGmvHistoricalPriceSelectionV1(input.priceSelection)),canonicalize(input.priceSelection)); // pin round-trips
 });
-for(const [name,absent,asOf] of [
-  ["a nearer day (D-1) has a fixing",new Set([day+1,day+3]),day+3],
-  ["the GMV day itself has a fixing",new Set([day+1,day+2]),day+3],
-  ["the chosen day is listed absent",new Set([day,day+1,day+2,day+3]),day+3],
-  ["the GMV day is after the table's as-of day",new Set([day+1,day+2,day+3]),day+2]
+for(const [name,mut] of [
+  ["a nearer day has no observation",i=>attest(i,3,T,[day+1])],
+  ["no absentDays at all",i=>{delete i.priceSelection.absentDays;}],
+  ["a nearer day was observed before its grace ended",i=>attest(i,3,"2026-09-27T12:00:00.000Z")],
+  ["the primary lookup of D was a transport failure",i=>{i.priceSelection.primaryLookup.reason="TRANSPORT_UNAVAILABLE";}],
+  ["D was observed before its own grace ended",i=>{i.priceSelection.primaryLookup.observedAt="2026-09-28T00:00:00.000Z";}],
+  ["an attested day is outside (price, D)",i=>{i.priceSelection.absentDays.push({day:day+3,observedAt:T});}],
+  ["the chosen day is attested absent",i=>{i.priceSelection.absentDays.push({day,observedAt:T});}],
+  ["a day is attested twice",i=>{i.priceSelection.absentDays.push({...i.priceSelection.absentDays[0]});}],
+  ["absentDays is empty",i=>{i.priceSelection.absentDays=[];}],
+  ["an attestation has an extra field",i=>{i.priceSelection.absentDays[0].status=404;}]
 ]) test(`D#2795 negative: lag 3 rejected when ${name}`,()=>{
-  const input=historicalInput(); lagged(input,3);
-  assert.throws(()=>verifyHistorical(input,absent,asOf),/HISTORICAL_PRICE_SELECTION_INVALID/);
+  const input=historicalInput(); lagged(input,3); attest(input,3); mut(input);
+  assert.throws(()=>verifyHistorical(input,NONE),/HISTORICAL_PRICE_SELECTION_INVALID/);
 });
-test("D#2795 lag 1 (legacy D-1) needs no table and a transport reason is still accepted",()=>{
+test("D#2795 a nearer day listed in the reviewed table needs no observation; the chosen day in the table is refused",()=>{
+  const input=historicalInput(); lagged(input,3); attest(input,3,T,[day+1]);
+  assert.equal(verifyHistorical(input,new Set([day+1])).fixingWindowDay,day);
+  assert.throws(()=>verifyHistorical(input,new Set([day+1,day])),/HISTORICAL_PRICE_SELECTION_INVALID/);
+});
+test("D#2795 lag 1 (legacy D-1) needs nothing and a transport reason is still accepted; absentDays at lag 1 is refused",()=>{
   const input=historicalInput(); fallback(input,"TRANSPORT_UNAVAILABLE");
   assert.equal(verifyGmvHistoricalPriceV1(input).fixingWindowDay,day);
+  input.priceSelection.absentDays=[{day:day+1,observedAt:T}];
+  assert.throws(()=>verifyGmvHistoricalPriceV1(input),/HISTORICAL_PRICE_SELECTION_INVALID/);
 });
-test("D#2795 the shipped table authorizes Nov 21 -> Nov 19 and refuses the real counterexamples",()=>{
-  assert.equal(MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS,7);
-  assert.equal(isEarlierPriceDayAuthorizedV1(20778,20776),true);   // 20777 and 20778 absent, 20776 present
+test("D#2795 pure authorization: Nov 21 replay shape, a later synthetic gap, and the real counterexamples",()=>{
+  assert.equal(MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS,7); assert.equal(GMV_PRICE_ABSENCE_GRACE_MS_V1,86400000);
+  assert.equal(isEarlierPriceDayAuthorizedV1(20778,20776),true);   // reviewed table: 20777 and 20778 absent
   assert.equal(isEarlierPriceDayAuthorizedV1(20778,20775),false);  // 20776 has a fixing
-  assert.equal(isEarlierPriceDayAuthorizedV1(20778,20771),false);  // 7 days back, nearer days have fixings
   assert.equal(isEarlierPriceDayAuthorizedV1(20773,20767),false);  // Astra counterexample: 20773 has its own fixing
   assert.equal(isEarlierPriceDayAuthorizedV1(20778,20778),false);
   assert.equal(isEarlierPriceDayAuthorizedV1(20778,20779),false);
-  assert.equal(isEarlierPriceDayAuthorizedV1(20783,20781),false);  // beyond the as-of day: not covered
   assert.equal(isEarlierPriceDayAuthorizedV1(20783,20782),true);   // legacy D-1 everywhere
-  assert.equal(GMV_PRICE_ABSENCE_AS_OF_DAY_V1,20792);
+  assert.equal(isEarlierPriceDayAuthorizedV1(20800,20798),false);  // no attestation: refused
+  const obs=d=>(d+2)*86400000;                                      // exactly end of day + 24 h
+  assert.equal(isEarlierPriceDayAuthorizedV1(20800,20798,new Map([[20800,obs(20800)],[20799,obs(20799)]])),true);  // post-20792 gap
+  assert.equal(isEarlierPriceDayAuthorizedV1(20800,20798,new Map([[20800,obs(20800)],[20799,obs(20799)-1]])),false);
+  assert.equal(isEarlierPriceDayAuthorizedV1(20800,20793,new Map([20794,20795,20796,20797,20798,20799,20800].map(d=>[d,obs(d)]))),true);   // 7 days
+  assert.equal(isEarlierPriceDayAuthorizedV1(20800,20792,new Map([20793,20794,20795,20796,20797,20798,20799,20800].map(d=>[d,obs(d)]))),false); // 8 days
   assert.deepEqual([...GMV_PRICE_KNOWN_ABSENT_DAYS_V1],[20730,20736,20761,20768,20777,20778,20782,20792]);
 });
 test("D#2795 a canonical selection round-trips",()=>{
@@ -118,7 +137,7 @@ test("D#2795 a canonical selection round-trips",()=>{
 });
 test("D#2795 a fallback that names a different fixing day than the signed aggregate is still rejected",()=>{
   const input=historicalInput(); lagged(input,3); input.priceSelection.priceWindowDay=day+1;
-  assert.throws(()=>verifyHistorical(input,new Set([day+2,day+3]),day+3),/HISTORICAL_PRICE_DATE_MISMATCH/);
+  assert.throws(()=>verifyHistorical(input,new Set([day+2,day+3])),/HISTORICAL_PRICE_DATE_MISMATCH/);
 });
 for(const delta of [-1,1]) test(`historical consumer rejects ${delta} micro-USD price difference`,()=>{
   const input=historicalInput(); input.expected.priceMicroUsdPerToken+=delta;
