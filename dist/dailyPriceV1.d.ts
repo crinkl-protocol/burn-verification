@@ -66,6 +66,8 @@ export interface VerifiedGmvHistoricalPriceV1 extends VerifiedGmvPriceAggregateV
     readonly originalStatementHash: string;
     readonly committeeSelectionEvidenceHash: string;
 }
+/** Furthest back (in whole UTC days) a burn may reach for a committee price when the GMV day has none. */
+export declare const MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS = 7;
 export declare function parseGmvHistoricalPriceSelectionV1(input: unknown): GmvHistoricalPriceSelectionV1;
 /**
  * An existing aggregate's signed publication and observation-window-end dates

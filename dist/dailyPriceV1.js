@@ -240,6 +240,8 @@ function reproduceObservationSet(input, verified) {
         digest("CRINKL_GMV_PRICE_SAMPLE_SET_ROOT_V1", reportHashes) !== aggregate.sampleCommitment.sampleSetRoot)
         reject("OBSERVATION_SET_COMMITMENT_MISMATCH");
 }
+/** Furthest back (in whole UTC days) a burn may reach for a committee price when the GMV day has none. */
+export const MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS = 7;
 export function parseGmvHistoricalPriceSelectionV1(input) {
     try {
         const selection = exact(input, ["rule", "gmvWindowDay", "priceWindowDay", "registryNetworkId",
@@ -248,7 +250,11 @@ export function parseGmvHistoricalPriceSelectionV1(input) {
         const gmvWindowDay = asNonNegativeInteger(selection.gmvWindowDay, "gmvWindowDay");
         const priceWindowDay = asNonNegativeInteger(selection.priceWindowDay, "priceWindowDay");
         const direct = priceWindowDay === gmvWindowDay && lookup.status === "AVAILABLE" && lookup.reason === "DIRECT_PRICE";
-        const fallback = priceWindowDay === gmvWindowDay - 1 && lookup.status === "UNAVAILABLE" &&
+        // D#2795: when the GMV day and the days just before it have no price, a burn may use the nearest
+        // EARLIER verified fixing, at most MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS back. Which day is "nearest" is the
+        // keeper's pinned choice (as before, a verifier cannot see what the keeper did not find); the bound is enforced here.
+        const lag = gmvWindowDay - priceWindowDay;
+        const fallback = lag >= 1 && lag <= MAX_GMV_PRICE_FALLBACK_LOOKBACK_DAYS && lookup.status === "UNAVAILABLE" &&
             (lookup.reason === "NOT_FOUND" || lookup.reason === "TRANSPORT_UNAVAILABLE");
         if (selection.rule !== "GMV_DAY_OR_PREVIOUS_DAY_V1" || (!direct && !fallback))
             reject("HISTORICAL_PRICE_SELECTION_INVALID");
